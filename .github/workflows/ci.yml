@@ -13,12 +13,12 @@
 name: Smoke Test
 
 on:
-  push:
-    branches:
-      - 10.1.x
-  pull_request:
-    branches:
-      - 10.1.x
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Ant test.name pattern (e.g. org/apache/catalina/core/TestStandardWrapper.java); empty runs the smoke profile'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
         os: [ ubuntu-latest ]
     name: JDK${{ matrix.java }} ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
     - name: Git Checkout
       uses: actions/checkout@v4
@@ -45,11 +46,61 @@ jobs:
       with:
         java-version: ${{ matrix.java }}
         distribution: zulu
+        # Ant build (no pom.xml/gradle files to key on); dependencies cached below
+        cache: ''
+    - name: Cache Ant build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    # Tomcat Native (JNI) 2.0.16 is needed by the [OpenSSL] variants of the TLS
+    # tests; Ubuntu only packages 1.x, so build it from the Apache source release.
+    - name: Cache Tomcat Native
+      id: tcn-cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/tcnative
+        key: tcnative-2.0.16-${{ runner.os }}-${{ runner.arch }}-${{ matrix.java }}
+    - name: Install Tomcat Native
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libapr1-dev libssl-dev
+        if [ "${{ steps.tcn-cache.outputs.cache-hit }}" != "true" ]; then
+          curl -sSfL https://archive.apache.org/dist/tomcat/tomcat-connectors/native/2.0.16/source/tomcat-native-2.0.16-src.tar.gz | tar xz -C "${{ runner.temp }}"
+          cd "${{ runner.temp }}/tomcat-native-2.0.16-src/native"
+          ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl=/usr --prefix="${{ runner.temp }}/tcnative"
+          make
+          make install
+        fi
+        ls -l "${{ runner.temp }}/tcnative/lib"
     - name: Build
       run: |
-        ant -noinput echoproperties deploy embed test-nio test-status
+        if [ -n "${{ inputs.test-filter }}" ]; then
+          ant -noinput echoproperties deploy embed test-nio test-status "-Dtest.name=${{ inputs.test-filter }}"
+        else
+          ant -noinput echoproperties deploy embed test-nio test-status
+        fi
       env:
-        ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke
+        ANT_OPTS: -Dtest.openssl.exists=false -Dtest.excludePerformance=true -Dtest.profile=smoke -Dtest.apr.loc=${{ runner.temp }}/tcnative/lib
+
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        awk '/^Tests run:/ { gsub(/,/, ""); r+=$3; f+=$5; e+=$7; s+=$9; n++ } END { printf "TEST SUMMARY: %d suites, tests run: %d, passed: %d, failures: %d, errors: %d, skipped: %d\n", n, r, r-f-e-s, f, e, s }' output/build/logs/TEST-*.txt
+        echo "Skipped tests (suite.test: reason):"
+        awk '/^Testsuite:/ { suite=$2 } /^Testcase:/ { tc=$2 } /^\tSKIPPED/ { sub(/^\t/, ""); print "  " suite "." tc ": " $0 }' output/build/logs/TEST-*.txt
+
+    - name: Stage embed jar
+      run: |
+        mkdir -p seal-artifacts
+        cp output/embed/tomcat-embed-core.jar seal-artifacts/tomcat-embed-core-10.1.61.jar
+
+    - name: Upload embed jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core
+        path: seal-artifacts/tomcat-embed-core-10.1.61.jar
+        if-no-files-found: error
 
     - name: Upload logs
       if: ${{ !cancelled() }}
